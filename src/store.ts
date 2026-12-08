@@ -45,8 +45,65 @@ export const DEFAULT_TRAJECTORY_MAX_CHARS = 12_000
 /** Default fraction of the trajectory budget kept verbatim (spec §2.3). */
 export const DEFAULT_TRAJECTORY_SIGNAL_RATIO = 0.5
 
+/**
+ * User-message source kinds that are host-injected context rather than
+ * something the user said: runtime/app wrappers, time stamps, the agent
+ * instruction file, and the skill catalog. They re-send every turn, so they
+ * carry no reviewable signal and would otherwise burn the whole digest budget
+ * on identical boilerplate. Unknown kinds fall through to "keep": the source
+ * map is merge-extensible, and silently dropping a producer's message is worse
+ * than spending a few characters on it.
+ */
+export const TRAJECTORY_INJECTED_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'runtime-context',
+  'time-context',
+  'agent-instructions',
+  'skill-catalog',
+])
+
 /** Per-role char caps shared by the trajectory digest and signal layers. */
 export const TRAJECTORY_ROLE_CAPS = { user: 300, assistant: 200 } as const
+
+/**
+ * Cap for a compaction checkpoint, far above the ordinary user cap.
+ *
+ * A checkpoint is not something a person said; it is the compacted summary of
+ * everything that came before, and after a compaction it is the ONLY record of
+ * that span. Capping it at the 300-char user budget left a compaction-triggered
+ * review with roughly 500 characters of total input — it saw essentially no
+ * history, which is exactly the failure this change exists to fix. Observed
+ * summaries run ~9k chars, so this admits the substance while still bounding it.
+ */
+export const TRAJECTORY_CHECKPOINT_CAP = 4_000
+
+/** Source kind of the compaction checkpoint, which carries the collapsed history. */
+export const COMPACT_CHECKPOINT_SOURCE_KIND = 'compact-checkpoint'
+
+/**
+ * Boilerplate preamble the compaction checkpoint prepends to its summary. It
+ * instructs the *agent* to treat the summary as background, which is meaningless
+ * to a reviewer and costs ~300 chars of the window. The `<compacted-summary>`
+ * body that follows is the only surviving record of an earlier span, so it is
+ * kept — dropping the whole checkpoint would blind the review to everything the
+ * compaction collapsed.
+ */
+export const COMPACT_CHECKPOINT_PREAMBLE = /^This is an automatically generated checkpoint[\s\S]*?\n\n/
+
+/** Strip the checkpoint preamble, keeping the summary body. */
+export function stripCompactCheckpointPreamble(text: string): string {
+  return text.replace(COMPACT_CHECKPOINT_PREAMBLE, '')
+}
+
+/**
+ * Whether one message is host-injected context a review should not spend its
+ * budget on. Assistant and tool messages are never "injected": their text is
+ * the work itself.
+ */
+export function isInjectedTrajectoryMessage(message: Pick<Message, 'source'> & { role?: Message['role'] }): boolean {
+  if (message.role !== undefined && message.role !== 'user') return false
+  const kind = (message.source as { kind?: unknown } | undefined)?.kind
+  return typeof kind === 'string' && TRAJECTORY_INJECTED_SOURCE_KINDS.has(kind)
+}
 
 /** Options for a store commit. */
 export interface CommitOptions {
@@ -399,16 +456,71 @@ export class HarnessStore {
   }
 }
 
-function digestOf(role: 'user' | 'assistant', blocks: Message['content']): string {
-  const text = messageText({ content: blocks })
+/**
+ * Render one trajectory line, or `undefined` when the message carries nothing
+ * worth a line.
+ *
+ * An assistant turn with neither text nor a tool call (reasoning-only) used to
+ * render as a bare `[assistant] ` line: pure budget waste that crowded real work
+ * out of the window. Both layers truncate the body at the same per-role cap and
+ * annotate tool calls, so a turn reads the same wherever it lands; only the role
+ * tag differs (`user/message` for the verbatim layer, per the pre-refactor
+ * format, `user` for the digest).
+ */
+function trajectoryLine(
+  role: 'user' | 'assistant',
+  blocks: Message['content'],
+  verbatim: boolean,
+  sourceKind?: unknown,
+): string | undefined {
+  let text = messageText({ content: blocks })
+  const isCheckpoint = role === 'user' && sourceKind === COMPACT_CHECKPOINT_SOURCE_KIND
+  // The checkpoint's preamble is exactly the per-role cap long, so without this
+  // the digest showed 300 chars of "treat this as background" and cut off the
+  // actual summary behind it.
+  if (isCheckpoint) text = stripCompactCheckpointPreamble(text)
   const toolNames = blocks
     .filter((block): block is Extract<Message['content'][number], { type: 'tool-call' }> =>
       block.type === 'tool-call')
     .map(block => block.name)
-  const limit = TRAJECTORY_ROLE_CAPS[role]
-  const cut = text.length > limit ? `${text.slice(0, limit)}…` : text
+  if (!text.trim() && toolNames.length === 0) return undefined
+  // A checkpoint carries the collapsed history, so it gets the checkpoint cap
+  // rather than the ordinary user cap that would reduce it to nothing.
+  const cap = isCheckpoint ? TRAJECTORY_CHECKPOINT_CAP : TRAJECTORY_ROLE_CAPS[role]
+  const cut = text.length > cap ? `${text.slice(0, cap)}…` : text
   const tools = toolNames.length > 0 ? ` [tools: ${[...new Set(toolNames)].join(', ')}]` : ''
-  return `[${role}] ${cut}${tools}`
+  return `[${verbatim ? `${role}/message` : role}] ${cut}${tools}`
+}
+
+/**
+ * Keep the newest digest lines that fit `budget`, marking how much was dropped.
+ *
+ * Truncation happens at LINE granularity from the tail, not by slicing the
+ * joined string: a review asks "what just happened?", so the oldest lines are
+ * the ones it can afford to lose, and every surviving line keeps its own
+ * beginning (its role tag and the start of what was said). Only when the single
+ * newest line cannot fit at all does that one line get head-truncated, because
+ * dropping its head would leave a fragment with no role tag.
+ */
+function truncateDigestTail(lines: readonly string[], budget: number): string {
+  const joined = lines.join('\n')
+  const marker = `… (truncated, ${joined.length} older characters omitted)`
+  const body = budget - marker.length - 2
+  if (body <= 0) return budget > 0 ? marker.slice(0, budget) : ''
+  const kept: string[] = []
+  let used = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    const add = kept.length > 0 ? 1 : 0
+    if (used + add + line.length > body) {
+      if (kept.length === 0) kept.push(line.slice(0, body))
+      break
+    }
+    kept.unshift(line)
+    used += add + line.length
+  }
+  const dropped = joined.length - used
+  return `… (truncated, ${dropped} older characters omitted)\n\n${kept.join('\n')}`
 }
 
 /**
@@ -433,49 +545,47 @@ export function serializeTrajectory(session: Session, maxChars: number, signalRa
   // event-style tags so existing tests and downstream consumers are stable.
   // tool-role messages (one tool result each) carry no planner-relevant text —
   // skip them entirely instead of calling messageText.
-  // A message longer than the digest's per-role cap is digested instead of
-  // kept verbatim: it would burn the signal budget without adding readable
-  // context, and the digest already carries its truncated form.
+  //
+  // An oversized message is TRUNCATED and the walk continues, never a `break`.
+  // A `break` here silently collapsed the whole verbatim layer to zero lines on
+  // any session whose newest turn was long — which is the normal case for an
+  // agent (observed assistant turns of 19k–32k chars), leaving the reviewer with
+  // only opening-context boilerplate. Truncating keeps the newest turns present,
+  // which is what "tail-biased" is supposed to mean.
   const signalLines: string[] = []
   let signalUsed = 0
   let split = messages.length
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!
     if (message.role === 'tool') continue
-    const text = messageText(message)
-    if (!text.trim()) continue
-    const cap = TRAJECTORY_ROLE_CAPS[message.role === 'assistant' ? 'assistant' : 'user']
-    if (text.length > cap) break
-    const tag = message.role === 'assistant' ? 'assistant/message' : 'user/message'
-    const line = `[${tag}] ${text}`
+    if (isInjectedTrajectoryMessage(message)) continue
+    const role = message.role === 'assistant' ? 'assistant' : 'user'
+    const line = trajectoryLine(role, message.content, true, (message.source as { kind?: unknown }).kind)
+    if (line === undefined) continue
+    // Budget exhaustion is the only legitimate stop: everything older is then
+    // carried by the digest layer.
     if (signalUsed + line.length > signalBudget) break
     signalLines.unshift(line)
     signalUsed += line.length
     split = i
   }
   // The digest layer mirrors the signal layer: tool-role messages carry no
-  // planner text, so they are skipped rather than emitted as bare `[user]` tag
-  // lines.
+  // planner text, host-injected context is skipped, and a message with neither
+  // text nor a tool call contributes no line at all.
   const digestLines: string[] = []
   for (let i = 0; i < split; i++) {
     const message = messages[i]!
     if (message.role === 'tool') continue
-    digestLines.push(digestOf(message.role === 'assistant' ? 'assistant' : 'user', message.content))
+    if (isInjectedTrajectoryMessage(message)) continue
+    const role = message.role === 'assistant' ? 'assistant' : 'user'
+    const line = trajectoryLine(role, message.content, false, (message.source as { kind?: unknown }).kind)
+    if (line !== undefined) digestLines.push(line)
   }
+  // The kept half is the TAIL. The previous `slice(0, body)` kept the session
+  // opening and discarded everything since, which is the opposite of the
+  // documented tail-bias and useless to a reviewer asking "what just happened?".
   let digest = digestLines.join('\n')
-  if (digest.length > digestBudget) {
-    // Reserve the cut marker (and its newline separator) before slicing the
-    // body, so the digest layer stays within digestBudget and the spec's
-    // "total ≤ maxChars" guarantee holds even when the signal layer uses its
-    // full share (spec §2.3). `markerFor(digestBudget)` has the longest digit
-    // count the body can take, so one refinement pass bounds the marker.
-    const total = digest.length
-    const markerFor = (body: number) => `… (truncated, showing the first ${body} characters of ${total})`
-    const body = Math.max(0, digestBudget - markerFor(digestBudget).length - 2)
-    digest = body > 0
-      ? `${markerFor(body)}\n\n${digest.slice(0, body)}`
-      : markerFor(0).length <= digestBudget ? markerFor(0) : ''
-  }
+  if (digest.length > digestBudget) digest = truncateDigestTail(digestLines, digestBudget)
   const signal = signalLines.join('\n\n')
   if (!signal) return digest
   return digest ? `${digest}\n\n${signal}` : signal

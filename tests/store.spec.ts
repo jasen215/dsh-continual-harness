@@ -795,5 +795,126 @@ describe('serializeTrajectory', () => {
     expect(text).toContain('(truncated') // the digest overflow is actually exercised
     expect(text.length).toBeLessThanOrEqual(1_000)
   })
+it('keeps recent turns verbatim even when the newest one exceeds the per-role cap', () => {
+    // Regression: the signal walk used to `break` on the first oversized message
+    // instead of truncating it. Real sessions end with a long assistant turn, so
+    // that `break` collapsed the verbatim layer to zero lines and the reviewer
+    // only ever saw opening boilerplate. Order matters, which is exactly why the
+    // original case above never caught it: it put the long message FIRST.
+    const session = Session.create(SessionId('traj-overlong-tail'))
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'old context' }],
+    }), { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'please stop using pwsh' }],
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        source: { provider: 'p', model: 'm' },
+        content: [{ type: 'text', text: 'long answer ' + 'y'.repeat(2000) }],
+      }),
+    } as never, { surfaceOp: 'append' })
+    const text = serializeTrajectory(session, 12_000, 0.5)
+    // The newest (oversized) turn and the recent correction both survive verbatim.
+    expect(text).toContain('[assistant/message] long answer')
+    expect(text).toContain('[user/message] please stop using pwsh')
+  })
+
+it('omits host-injected context and empty assistant turns from both layers', () => {
+    // Injected context re-sends every turn. Observed on a real gate call: 39% of
+    // the digest budget was runtime/time/instruction/skill boilerplate and 28%
+    // was tool-only assistant turns, leaving 27% for actual work.
+    const session = Session.create(SessionId('traj-noise'))
+    session.append('user/message', createUserMessage({
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: 'INJECTED-RUNTIME-BOILERPLATE' }],
+    } as never), { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      source: { kind: 'skill-catalog' },
+      content: [{ type: 'text', text: 'INJECTED-SKILL-CATALOG' }],
+    } as never), { surfaceOp: 'append' })
+    // A reasoning-only assistant turn has neither prose nor a tool call.
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        source: { provider: 'p', model: 'm' },
+        content: [],
+      }),
+    } as never, { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'the real question' }],
+    }), { surfaceOp: 'append' })
+    const text = serializeTrajectory(session, 12_000, 0.5)
+    expect(text).toContain('the real question')
+    expect(text).not.toContain('INJECTED-RUNTIME-BOILERPLATE')
+    expect(text).not.toContain('INJECTED-SKILL-CATALOG')
+    expect(text).not.toContain('[assistant] \n')
+  })
+
+it('truncates the digest from the head, keeping the most recent older lines', () => {
+    // Regression: the digest used `slice(0, body)`, which kept the opening of the
+    // session and discarded everything since — the opposite of the documented
+    // tail bias, and useless to a reviewer asking "what just happened?".
+    const session = Session.create(SessionId('traj-digest-tail'))
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'EARLIEST-MARKER ' + 'a'.repeat(200) }],
+    }), { surfaceOp: 'append' })
+    for (let i = 0; i < 40; i++) {
+      session.append('user/message', createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `filler-${i} ` + 'b'.repeat(200) }],
+      }), { surfaceOp: 'append' })
+    }
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'NEWEST-OLDER-MARKER' }],
+    }), { surfaceOp: 'append' })
+    // Force everything into the digest by spending no budget on the signal layer.
+    const text = serializeTrajectory(session, 2_000, 0)
+    expect(text).toContain('(truncated')
+    expect(text).toContain('NEWEST-OLDER-MARKER')
+    expect(text).not.toContain('EARLIEST-MARKER')
+    expect(text.length).toBeLessThanOrEqual(2_000)
+  })
+
+it('keeps the compact-checkpoint summary but drops its preamble', () => {
+    // The preamble is exactly the 300-char per-role cap, so before this the
+    // digest showed 300 chars of "treat this as background" and cut off the
+    // 8.8k summary that is the only surviving record of the collapsed span.
+    const preamble = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
+    const session = Session.create(SessionId('traj-checkpoint'))
+    session.append('user/message', createUserMessage({
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: `${preamble}\n\n<compacted-summary>REAL-SUMMARY-CONTENT</compacted-summary>` }],
+    } as never), { surfaceOp: 'append' })
+    const text = serializeTrajectory(session, 12_000, 0.5)
+    expect(text).toContain('REAL-SUMMARY-CONTENT')
+    expect(text).not.toContain('without acknowledging this checkpoint')
+  })
+
+it('gives a compaction checkpoint a budget large enough to carry the collapsed history', () => {
+    // Regression: after a compaction the checkpoint is the only record of
+    // everything before it, yet it was capped at the 300-char user budget and
+    // trimmed into a ~500-char total input — a review that saw no history at
+    // all. Observed summaries run ~9k chars.
+    const summary = 'HISTORY-MARKER ' + 'z'.repeat(3_000)
+    const session = Session.create(SessionId('traj-checkpoint-budget'))
+    session.append('user/message', createUserMessage({
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: `\n\n<compacted-summary>${summary}</compacted-summary>` }],
+    } as never), { surfaceOp: 'append' })
+    const text = serializeTrajectory(session, 12_000, 0.5)
+    expect(text).toContain('HISTORY-MARKER')
+    // Far more than the 300-char user cap made it through.
+    expect(text.length).toBeGreaterThan(1_000)
+  })
+
 })
 
