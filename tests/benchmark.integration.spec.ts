@@ -18,19 +18,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { stubInbox } from './fake-inbox.ts'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
 import { appendReview } from '../src/audit.ts'
 import type { ExecutorEvidence } from '../src/benchmark.ts'
 import { HARNESS_SCHEMA_VERSION } from '../src/domain.ts'
 import { errorMessage, makeFakeLlm, pairedFeedback, pairedReplies, SCORE_70, SCORE_90, VALID_EVIDENCE } from './fake-llm.ts'
+import { executeToolCall, mountToolStack } from './tool-stack.ts'
 import { getGlobalHarnessStateDir, getLocalHarnessStateDir, saveHarnessState } from '../src/storage.ts'
 import { HarnessStore } from '../src/store.ts'
 import type { HarnessState } from '../src/types.ts'
@@ -85,9 +82,7 @@ function pluginConfig(root: string) {
 /** Mount the REAL plugin through apply(), exactly as a dsh profile would. */
 async function mount(home: string): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(ToolRuntime)
+  await mountToolStack(ctx)
   await ctx.plugin(plugin, pluginConfig(home))
   return ctx
 }
@@ -98,13 +93,7 @@ async function execute(
   args: unknown,
   agent: Agent,
 ): Promise<ToolExecutionResult> {
-  return ctx.tools.execute({
-    signal: testToolSignal,
-    callId: ToolCallId(`call-${Math.random()}`),
-    name: 'harness_benchmark',
-    arguments: args,
-    agent,
-  })
+  return executeToolCall(ctx, 'harness_benchmark', args, agent, testToolSignal)
 }
 
 /** Parse the compact JSON returned by a successful tool call. */
