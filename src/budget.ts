@@ -4,7 +4,7 @@
  * @module dsh-continual-harness
  */
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
-import { messageText } from './store.ts'
+import { messageText } from './trajectory.ts'
 
 /** Shared char→token estimate ratio for Route A and Route B (spec §2.2). */
 export const DEFAULT_TOKEN_PER_CHAR_RATIO = 0.5

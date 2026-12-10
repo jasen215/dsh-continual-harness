@@ -130,6 +130,17 @@ function turnEnd(session: Session, seq: number): void {
   })
 }
 
+function compactionEnd(session: Session, seq: number, error?: string): void {
+  // `error` is the dsh-compaction marker for an unsuccessful attempt, which did
+  // not fold the history.
+  ctx.emit('session/event', session, {
+    type: 'compaction/end',
+    seq,
+    time: Date.now(),
+    data: { compactionId: `c${seq}`, turn: null, ...(error === undefined ? {} : { error }) },
+  } as never)
+}
+
 let ctx: Context
 
 /** Hermetic store: harness root + skills dir both inside one temp home. */
@@ -1051,5 +1062,28 @@ describe('registerHarnessDriver', () => {
     expect(reviews[0]?.refinementId).toBe('auto-1')
     // the materialization failure stays visible but never demotes the commit
     expect(reviews[0]?.rationale).toContain('materialization-failed')
+  })
+
+  it('reviews a successful compaction but skips a failed one', async () => {
+    ctx = new Context()
+    const llm = makeLlm([{ approved: false, rationale: 'nothing to fix' }])
+    const agents = makeAgents()
+    ctx.provide('llm', llm as never)
+    ctx.provide('agents', agents as never)
+    const store = testStore(tempHome())
+    // An interval the session never reaches, so only compaction can gate here.
+    registerDriver(ctx, store, driverOptions({ turnInterval: 99 }))
+    const agent = stubAgent('driver-compaction-error')
+    agents.register(agent)
+
+    // A failed compaction did not fold the history, so a review would read a
+    // half-written context and spend the cooldown on it.
+    compactionEnd(agent.session, 1, 'summarizer returned invalid JSON')
+    await settle()
+    expect(llm.callCount).toBe(0)
+
+    compactionEnd(agent.session, 2)
+    await settle()
+    expect(llm.callCount).toBe(1)
   })
 })

@@ -46,6 +46,7 @@ src/
   wrapup.ts      deterministic session wrap-up suggestions (keep/promote/archive)
   planner.ts     LLM planning prompts and JSON parsing (plan / auto-refine review prompts)
   store.ts       HarnessStore: combined storage + event publishing (session events + agent-scoped events)
+  trajectory.ts  two-layer tail-biased trajectory (verbatim tail + digest) under a hard char budget
   complete.ts    completeViaAgent: completion through ctx.get('llm')
   benchmark.ts   benchmark cases/snapshots + atomic benchmark store persistence
   evaluate.ts    isolated per-cell executor/reviewer evaluation (evidence + score)
