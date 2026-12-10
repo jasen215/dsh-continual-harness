@@ -3,19 +3,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { stubInbox } from './fake-inbox.ts'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { MAX_BENCH_CASES } from '../src/benchmark.ts'
 import { captureReferenceSnapshot, loadBenchmark, loadReferenceSnapshot } from '../src/benchmark-store.ts'
 import type { BenchmarkDecision, ExecutorEvidence } from '../src/benchmark.ts'
 import type { RefineCoordinator } from '../src/coordinator-types.ts'
 import { errorMessage, makeFakeLlm, pairedFeedback, pairedReplies, SCORE_70, VALID_EVIDENCE } from './fake-llm.ts'
+import { executeToolCall, mountToolStack } from './tool-stack.ts'
 import { HarnessStore } from '../src/store.ts'
 import { registerBenchmarkTool } from '../src/tool-benchmark.ts'
 import type { BenchmarkToolOptions } from '../src/tool-benchmark.ts'
@@ -103,22 +100,14 @@ function refinementResult(id: string, edits: RefinementResult['appliedEdits'] = 
 /** Mount the tools service and register harness_refine over one fake coordinator. */
 async function mountRefineTool(coordinator: RefineCoordinator, options: ToolOptions): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(ToolRuntime)
+  await mountToolStack(ctx)
   registerHarnessTool(ctx, coordinator, options)
   return ctx
 }
 
 /** Execute the harness_refine tool through the live agent. */
 async function executeTool(ctx: Context, name: string, args: unknown, liveAgent: Agent): Promise<ToolExecutionResult> {
-  return ctx.tools.execute({
-    signal: testToolSignal,
-    callId: ToolCallId(`call-${Math.random()}`),
-    name,
-    arguments: args,
-    agent: liveAgent,
-  })
+  return executeToolCall(ctx, name, args, liveAgent, testToolSignal)
 }
 
 /** Default benchmark tool options mirroring the spec §5 defaults. */
@@ -135,9 +124,7 @@ const OPTIONS: BenchmarkToolOptions = {
 /** Mount the tools service and register the benchmark tool over one temp store. */
 async function mount(home: string): Promise<{ ctx: Context; store: HarnessStore }> {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(ToolRuntime)
+  await mountToolStack(ctx)
   const store = new HarnessStore(ctx, { harnessRoot: home, skillsDir: join(home, 'skills') })
   registerBenchmarkTool(ctx, store, OPTIONS)
   return { ctx, store }
@@ -149,13 +136,7 @@ async function execute(
   args: unknown,
   agent?: Agent,
 ): Promise<ToolExecutionResult> {
-  return ctx.tools.execute({
-    signal: testToolSignal,
-    callId: ToolCallId(`call-${Math.random()}`),
-    name: 'harness_benchmark',
-    arguments: args,
-    ...(agent === undefined ? {} : { agent }),
-  })
+  return executeToolCall(ctx, 'harness_benchmark', args, agent, testToolSignal)
 }
 
 /** Parse the compact JSON returned by a successful tool call. */
@@ -613,13 +594,13 @@ describe('harness_benchmark run', () => {
         yield { type: 'finish' as const, reason: { kind: 'success' as const } }
       },
     } as never)
-    const result = await ctx.tools.execute({
-      signal: controller.signal,
-      callId: ToolCallId(`call-${Math.random()}`),
-      name: 'harness_benchmark',
-      arguments: { action: 'run', reference_snapshot_id: referenceId, refinement_id: refinementId },
+    const result = await executeToolCall(
+      ctx,
+      'harness_benchmark',
+      { action: 'run', reference_snapshot_id: referenceId, refinement_id: refinementId },
       agent,
-    })
+      controller.signal,
+    )
     expect(result.isError).toBe(true)
     if (!result.isError) throw new Error('expected tool failure')
     expect(result.error.message).toMatch(/benchmark:run:aborted/)

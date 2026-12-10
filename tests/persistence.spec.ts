@@ -23,7 +23,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionFormatUnsupportedError } from '@deepseek-ai/dsh-session-persistence'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { HARNESS_REFINEMENT_EVENT, registerSessionEventType } from '../src/domain.ts'
 
 const tempDirs: string[] = []
@@ -47,16 +48,18 @@ function event(type: string, seq: number, data: unknown, ignorable?: true): Reco
 const legacyRefinement = { id: 'legacy-ref-1', summary: 'written before the ignorable probe landed' }
 
 /**
- * Build one JSONL backend over `root`. The coordinator's write path calls
- * `ctx.sessions.list()` at construction, so the session store must be
- * registered before the backend is built; Cordis `Service` constructors
- * register synchronously (unlike `ctx.plugin`, which defers startup), so
- * direct construction is required here.
+ * Build one JSONL backend over `root`. dsh 0.2.1 stopped exporting the backend
+ * class as a default export: the storage service now installs itself from the
+ * package's plugin entry, so the only supported way to construct it is
+ * `ctx.plugin(...)` and then read `ctx.sessionPersistence`. The session store
+ * is mounted first because the coordinator's write path calls
+ * `ctx.sessions.list()` at construction.
  */
-function backend(root: string): JsonlSessionPersistence {
+async function backend(root: string): Promise<{ persistence: SessionPersistence }> {
   const ctx = new Context()
   new SessionStore(ctx)
-  return new JsonlSessionPersistence(ctx, { root, compression: 'none' })
+  await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+  return { persistence: ctx.sessionPersistence }
 }
 
 /** The single plaintext session artifact the backend materialized under `root`. */
@@ -89,9 +92,10 @@ async function seedLegacyLog(
   root: string,
   id: string,
   events: readonly Record<string, unknown>[],
-): Promise<JsonlSessionPersistence> {
+): Promise<{ persistence: SessionPersistence }> {
   const header = Session.create(SessionId(id)).header
-  const handle = await backend(root).create(header)
+  const seeding = await backend(root)
+  const handle = await seeding.persistence.create(header)
   try {
     await handle.flush()
   } finally {
@@ -104,8 +108,8 @@ async function seedLegacyLog(
 }
 
 /** Open `id` read-only through the real backend and return its validated log. */
-async function readStored(persistence: JsonlSessionPersistence, id: string) {
-  const handle = await persistence.open(SessionId(id), 'read')
+async function readStored(backend: { persistence: SessionPersistence }, id: string) {
+  const handle = await backend.persistence.open(SessionId(id), 'read')
   const result = await handle.read()
   await handle.close()
   return result

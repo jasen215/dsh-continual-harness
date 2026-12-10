@@ -3,17 +3,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { AgentRegistry, agentEvents } from '@deepseek-ai/dsh-agent'
+import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { stubInbox } from './fake-inbox.ts'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
-import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId, KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
 import { loadReviews } from '../src/audit.ts'
+import { executeToolCall, mountToolStack } from './tool-stack.ts'
 import { HARNESS_REFINEMENT_EVENT, isHarnessStateSource } from '../src/domain.ts'
 import { PLUGIN_LOG_FILE_NAME } from '../src/logfile.ts'
 import { HarnessStore } from '../src/store.ts'
@@ -67,13 +66,7 @@ async function execute(
   args: unknown,
   agent: Agent,
 ): Promise<ToolExecutionResult> {
-  return ctx.tools.execute({
-    signal: testToolSignal,
-    callId: ToolCallId(`call-${Math.random()}`),
-    name,
-    arguments: args,
-    agent,
-  })
+  return executeToolCall(ctx, name, args, agent, testToolSignal)
 }
 
 /** Parse the compact JSON returned by a successful tool call. */
@@ -127,18 +120,14 @@ const PLAN = {
 describe('plugin registration', () => {
   it('mounts the plugin and registers the harness_refine tool', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(tempHome()))
     expect(ctx.tools.get('harness_refine')?.name).toBe('harness_refine')
   })
 
   it('registers harness/refinement in the known session event types for legacy log reads', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(tempHome()))
     // The persistence read path refuses a log whose event type is outside the
     // known set unless the event is marked ignorable. Older plugin builds
@@ -149,32 +138,24 @@ describe('plugin registration', () => {
 
   it('registers harness_wrapup by default and skips it when wrapupEnabled is false', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(tempHome()))
     expect(ctx.tools.get('harness_wrapup')?.name).toBe('harness_wrapup')
 
     const off = new Context()
-    await off.plugin(SystemPrompt)
-    await off.plugin(AgentRegistry)
-    await off.plugin(ToolRuntime)
+    await mountToolStack(off)
     await off.plugin(plugin, { ...pluginConfig(tempHome()), wrapupEnabled: false })
     expect(off.tools.get('harness_wrapup')).toBeUndefined()
   })
 
   it('accepts maxInjectedEntriesPerKind and validates it as a positive integer', async () => {
     const ok = new Context()
-    await ok.plugin(SystemPrompt)
-    await ok.plugin(AgentRegistry)
-    await ok.plugin(ToolRuntime)
+    await mountToolStack(ok)
     await ok.plugin(plugin, { ...pluginConfig(tempHome()), maxInjectedEntriesPerKind: 3 })
     expect(ok.tools.get('harness_refine')).toBeDefined()
 
     const bad = new Context()
-    await bad.plugin(SystemPrompt)
-    await bad.plugin(AgentRegistry)
-    await bad.plugin(ToolRuntime)
+    await mountToolStack(bad)
     await expect(
       bad.plugin(plugin, { ...pluginConfig(tempHome()), maxInjectedEntriesPerKind: 1.5 }),
     ).rejects.toThrow()
@@ -182,9 +163,7 @@ describe('plugin registration', () => {
 
   it('accepts custom skill bundle limits and rejects non-positive values', async () => {
     const ok = new Context()
-    await ok.plugin(SystemPrompt)
-    await ok.plugin(AgentRegistry)
-    await ok.plugin(ToolRuntime)
+    await mountToolStack(ok)
     await ok.plugin(plugin, {
       ...pluginConfig(tempHome()),
       maxSkillFiles: 5,
@@ -194,9 +173,7 @@ describe('plugin registration', () => {
     expect(ok.tools.get('harness_refine')).toBeDefined()
 
     const bad = new Context()
-    await bad.plugin(SystemPrompt)
-    await bad.plugin(AgentRegistry)
-    await bad.plugin(ToolRuntime)
+    await mountToolStack(bad)
     await expect(
       bad.plugin(plugin, { ...pluginConfig(tempHome()), maxSkillFiles: 0 }),
     ).rejects.toThrow()
@@ -205,9 +182,7 @@ describe('plugin registration', () => {
   it('rolls back a prior global refinement through the tool without an LLM', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(home))
 
     const seeder = new HarnessStore(new Context(), { harnessRoot: home, skillsDir: join(home, 'skills') })
@@ -232,9 +207,7 @@ describe('governance default mode', () => {
   it('performs a global write without consulting the approval service', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm(PLAN) as never)
 
     const stub = { ask: vi.fn(async () => ({ value: 'approve' })) }
@@ -254,9 +227,7 @@ describe('governance default mode', () => {
   it('records a gate verdict to reviews.jsonl under the harness root when the turn interval is reached', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makeLlm([
       { approved: true, rationale: 'interval reached' },
       { id: 'auto_1', summary: 'auto', edits: [{ action: 'create', kind: 'memory', id: 'm1', blastRadius: 'project', content: 'learned' }] },
@@ -301,9 +272,7 @@ describe('governance default mode', () => {
   it('drains pending review work when a session is disposed', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makeLlm([
       { approved: true, rationale: 'first interval' },
       { id: 'auto_1', summary: 'auto one', edits: [{ action: 'create', kind: 'memory', id: 'm1', blastRadius: 'project', content: 'learned' }] },
@@ -351,9 +320,7 @@ describe('governance conservative mode', () => {
   it('blocks a global write the user rejects', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm(PLAN) as never)
 
     const stub = { ask: vi.fn(async () => ({ value: 'reject' })) }
@@ -375,9 +342,7 @@ describe('governance conservative mode', () => {
   it('allows a global write the user approves', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm(PLAN) as never)
 
     const stub = { ask: vi.fn(async () => ({ value: 'approve' })) }
@@ -399,9 +364,7 @@ describe('governance config defaults', () => {
   it('wires the default file log into the harness root with mode 0600', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(home))
 
     // logToFile defaults to true: the exporter attached during apply lazily
@@ -416,9 +379,7 @@ describe('governance config defaults', () => {
   it('does not create the file log when logToFile is disabled', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, { ...pluginConfig(home), logToFile: false })
 
     ctx.logger('harness').info('not persisted')
@@ -429,9 +390,7 @@ describe('governance config defaults', () => {
   it('enforces the default maxEntryGrowth cap on a global update through the tool', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
 
     // Seed a one-character global memory entry through the shared store file.
     const seeder = new HarnessStore(new Context(), { harnessRoot: home, skillsDir: join(home, 'skills') })
@@ -466,9 +425,7 @@ describe('governance config defaults', () => {
 describe('optional refine command capability', () => {
   it('mounts without a commands capability, keeps the normal tools, and warns once', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     const warns: string[] = []
     ctx.logger.exporter({
       levels: { default: 3 },
@@ -485,9 +442,7 @@ describe('optional refine command capability', () => {
 
   it('registers the refine command through a commands capability and unregisters it on unload', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     const dispose = vi.fn()
     const register = vi.fn(() => dispose)
     ctx.provide('commands', { register })
@@ -501,25 +456,19 @@ describe('optional refine command capability', () => {
 describe('benchmark tool registration', () => {
   it('registers the harness_benchmark tool by default and skips it when disabled', async () => {
     const on = new Context()
-    await on.plugin(SystemPrompt)
-    await on.plugin(AgentRegistry)
-    await on.plugin(ToolRuntime)
+    await mountToolStack(on)
     await on.plugin(plugin, pluginConfig(tempHome()))
     expect(on.tools.get('harness_benchmark')?.name).toBe('harness_benchmark')
 
     const off = new Context()
-    await off.plugin(SystemPrompt)
-    await off.plugin(AgentRegistry)
-    await off.plugin(ToolRuntime)
+    await mountToolStack(off)
     await off.plugin(plugin, { ...pluginConfig(tempHome()), benchmark: { enabled: false } })
     expect(off.tools.get('harness_benchmark')).toBeUndefined()
   })
 
   it('accepts explicit benchmark config and still registers the tool', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, {
       ...pluginConfig(tempHome()),
       benchmark: { enabled: true, defaultRuns: 2, maxRuns: 5, passThreshold: 70, regressionTolerance: 5, maxFailedCells: 1 },
@@ -529,9 +478,7 @@ describe('benchmark tool registration', () => {
 
   it('keeps the existing tools registered when the benchmark tool is on', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(tempHome()))
     expect(ctx.tools.get('harness_refine')?.name).toBe('harness_refine')
     expect(ctx.tools.get('harness_wrapup')?.name).toBe('harness_wrapup')
@@ -543,9 +490,7 @@ describe('harness-state projection', () => {
   it('injects the overview when the digest changes and skips when it does not', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(home))
 
     const { agent } = stubAgent('projected')
@@ -589,9 +534,7 @@ describe('harness-state projection', () => {
   it('replaces the previous harness-state block on digest change instead of accumulating', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(home))
 
     const { agent, session } = stubAgent('projected-replace')
@@ -645,9 +588,7 @@ describe('harness-state projection', () => {
   it('skips re-injection when a follow-up message carries no evidence', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, { ...pluginConfig(home), maxInjectedEntriesPerKind: 1 })
 
     const { agent, session } = stubAgent('gated-no-evidence')
@@ -701,9 +642,7 @@ describe('harness-state projection', () => {
   it('re-injects when the question surfaces an evidence-backed entry the block lacks', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, { ...pluginConfig(home), maxInjectedEntriesPerKind: 1, injectionAnchor: 'query' })
 
     const { agent, session } = stubAgent('gated-topic-switch')
@@ -753,9 +692,7 @@ describe('harness-state projection', () => {
   it('keeps one block across a topic change when injectionAnchor is stable', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, { ...pluginConfig(home), injectionAnchor: 'stable' })
 
     const { agent, session } = stubAgent('gated-stable-anchor')
@@ -816,9 +753,7 @@ describe('harness-state projection', () => {
   it('re-publishes under a stable anchor when the harness state changes', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, { ...pluginConfig(home), injectionAnchor: 'stable' })
 
     const { agent, session } = stubAgent('gated-stable-refinement')
@@ -876,9 +811,7 @@ describe('harness-state projection', () => {
   it('publishes on the next step when the first step was vacuous', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     await ctx.plugin(plugin, pluginConfig(home))
 
     const { agent } = stubAgent('gated-vacuous-first-step')
@@ -944,9 +877,7 @@ describe('skill bundle acceptance', () => {
   it('restores and clears bundle files on rollback of a create', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm({
       id: 'refine_bundle',
       summary: 'create a bundle skill',
@@ -978,9 +909,7 @@ describe('skill bundle acceptance', () => {
     mkdirSync(join(home, 'skills', 'mine'), { recursive: true })
     writeFileSync(join(home, 'skills', 'mine', 'SKILL.md'), '---\nname: mine\n---\nuser skill')
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm({
       id: 'refine_take',
       summary: 'try to take a user name',
@@ -1000,9 +929,7 @@ describe('post-apply diagnostics wiring', () => {
   it('attaches a completed diagnostics report to tool output by default', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm(PLAN) as never)
     await ctx.plugin(plugin, pluginConfig(home))
 
@@ -1014,9 +941,7 @@ describe('post-apply diagnostics wiring', () => {
   it('omits diagnostics entirely when diagnosticsEnabled is false', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm(PLAN) as never)
     await ctx.plugin(plugin, { ...pluginConfig(home), diagnosticsEnabled: false })
 
@@ -1028,9 +953,7 @@ describe('post-apply diagnostics wiring', () => {
   it('reports security issues from the local provider when securityEnabled is true', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm({
       id: 'refine_secret',
       summary: 'create a skill with a secret',
@@ -1054,9 +977,7 @@ describe('post-apply diagnostics wiring', () => {
   it('does not invoke the security provider when securityEnabled is false', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     // The same credential-like body the securityEnabled: true test flags must
     // produce no finding here: securityEnabled gates the provider at runner
     // construction, so the local provider is never wired in to run.
@@ -1083,9 +1004,7 @@ describe('harness_refine bundle materialization result', () => {
   it('reports materialization status and writes the bundle files', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     ctx.provide('llm', makePlanLlm({
       id: 'refine_bundle',
       summary: 'create a bundle skill',
@@ -1128,9 +1047,7 @@ describe('harness_refine bundle materialization result', () => {
   it('deletes a user-added file from an owned bundle on the next update', async () => {
     const home = tempHome()
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(ToolRuntime)
+    await mountToolStack(ctx)
     // seed the owned bundle through the store (an update plan cannot create a
     // missing entry), then drop a foreign file into it
     const seeder = new HarnessStore(new Context(), { harnessRoot: home, skillsDir: join(home, 'skills') })
