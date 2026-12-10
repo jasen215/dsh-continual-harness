@@ -46,6 +46,7 @@ src/
   wrapup.ts      确定性的会话收尾建议（keep/promote/archive）
   planner.ts     LLM 规划提示词与 JSON 解析（plan / auto-refine review 两条提示词）
   store.ts       HarnessStore：组合存储 + 事件发布（session 事件 + agent 作用域事件）
+  trajectory.ts  两段式 tail-biased 轨迹（最近轮次原样 + 早期摘要），严守字符预算
   complete.ts    completeViaAgent：经 ctx.get('llm') 调用补全
   benchmark.ts   基准用例/快照 + 基准 store 原子持久化
   evaluate.ts    隔离的逐 cell 执行器/评审器评估（evidence + score）

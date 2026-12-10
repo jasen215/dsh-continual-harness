@@ -110,6 +110,12 @@ export function registerHarnessDriver(
     // by the compaction capability, so it falls outside this package's union.
     const rawType = (event as { type: string }).type
     if (rawType === 'compaction/end' && options.compact) {
+      // A compaction that ended in an error did not fold the history: the
+      // session is left mid-shape, so a review here would read a half-written
+      // context and, worse, spend the cooldown on it. Reviews are cheap to
+      // defer and expensive to waste, so a failed compaction never triggers one.
+      const failure = (event as { data?: { error?: unknown } }).data?.error
+      if (failure !== undefined && failure !== null && failure !== '') return
       scheduleGate(String(session.id), state, 'compact')
     }
   })

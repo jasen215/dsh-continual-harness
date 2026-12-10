@@ -1,8 +1,8 @@
 /**
  * The harness store: read/merge/apply/rollback over local and global state
- * files, trajectory serialization, and the commit path that persists each
- * refinement and emits the scoped `harness/refined` event. A plain class
- * owned by the plugin's `apply`; not a Cordis service.
+ * files, and the commit path that persists each refinement and emits the
+ * scoped `harness/refined` event. A plain class owned by the plugin's `apply`;
+ * not a Cordis service.
  * @module dsh-continual-harness
  */
 
@@ -10,13 +10,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import type { Message } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { buildSnapshot } from './benchmark.ts'
 import type { HarnessSnapshot } from './benchmark.ts'
 import { applyRefinementProposal, entryToEditFields, rollbackProposal, touchedSkillIds } from './refine.ts'
 import { buildQueryFromSession, buildStableAnchor, DEFAULT_ENTRIES_PER_KIND, DEFAULT_INDEX_LINES, formatHarnessStateForPromptStructured, STABLE_ANCHOR_NOTE, type InjectionAnchor } from './render.ts'
 import { projectTagFor } from './project.ts'
+import { DEFAULT_TRAJECTORY_MAX_CHARS, DEFAULT_TRAJECTORY_SIGNAL_RATIO, serializeTrajectory } from './trajectory.ts'
 import { defaultSkillFsOps, inspectSkillBundle, reconcileSkillFiles } from './skills-fs.ts'
 import { DEFAULT_SKILL_BUNDLE_LIMITS } from './skills.ts'
 import type { SkillBundleLimits } from './skills.ts'
@@ -38,15 +38,6 @@ import {
 import type { SessionProjectionState } from './session-state.ts'
 import { aggregateUsage } from './usage.ts'
 import type { HarnessState, MaterializationResult, RefinementKind, RefinementProposal, RefinementResult } from './types.ts'
-
-/** Default tail-biased trajectory window for planning (spec §2.3: 12k). */
-export const DEFAULT_TRAJECTORY_MAX_CHARS = 12_000
-
-/** Default fraction of the trajectory budget kept verbatim (spec §2.3). */
-export const DEFAULT_TRAJECTORY_SIGNAL_RATIO = 0.5
-
-/** Per-role char caps shared by the trajectory digest and signal layers. */
-export const TRAJECTORY_ROLE_CAPS = { user: 300, assistant: 200 } as const
 
 /** Options for a store commit. */
 export interface CommitOptions {
@@ -397,104 +388,4 @@ export class HarnessStore {
       rollbackOf: rollbackId,
     })
   }
-}
-
-function digestOf(role: 'user' | 'assistant', blocks: Message['content']): string {
-  const text = messageText({ content: blocks })
-  const toolNames = blocks
-    .filter((block): block is Extract<Message['content'][number], { type: 'tool-call' }> =>
-      block.type === 'tool-call')
-    .map(block => block.name)
-  const limit = TRAJECTORY_ROLE_CAPS[role]
-  const cut = text.length > limit ? `${text.slice(0, limit)}…` : text
-  const tools = toolNames.length > 0 ? ` [tools: ${[...new Set(toolNames)].join(', ')}]` : ''
-  return `[${role}] ${cut}${tools}`
-}
-
-/**
- * Two-layer tail-biased trajectory (spec §2.3): the signal layer keeps the
- * most recent messages verbatim up to `maxChars * signalRatio`; the digest
- * layer truncates everything older (user 300 / assistant 200 chars + tool
- * names). Input is the surface-ordered derived history — the same messages
- * the host loop already sent — so no event-structure re-parsing is needed.
- *
- * Compatibility: the signal layer labels lines `[user/message]` /
- * `[assistant/message]` exactly like the pre-refactor serializer, so the
- * existing store.spec assertions keep passing; the digest layer uses the
- * shorter `[user]` / `[assistant]` tags.
- */
-export function serializeTrajectory(session: Session, maxChars: number, signalRatio = DEFAULT_TRAJECTORY_SIGNAL_RATIO): string {
-  if (maxChars <= 0) return ''
-  const messages = session.deriveMessages()
-  const signalBudget = Math.floor(maxChars * Math.min(1, Math.max(0, signalRatio)))
-  const digestBudget = maxChars - signalBudget
-
-  // Signal layer: verbatim tail, newest last, labelled with the legacy
-  // event-style tags so existing tests and downstream consumers are stable.
-  // tool-role messages (one tool result each) carry no planner-relevant text —
-  // skip them entirely instead of calling messageText.
-  // A message longer than the digest's per-role cap is digested instead of
-  // kept verbatim: it would burn the signal budget without adding readable
-  // context, and the digest already carries its truncated form.
-  const signalLines: string[] = []
-  let signalUsed = 0
-  let split = messages.length
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]!
-    if (message.role === 'tool') continue
-    const text = messageText(message)
-    if (!text.trim()) continue
-    const cap = TRAJECTORY_ROLE_CAPS[message.role === 'assistant' ? 'assistant' : 'user']
-    if (text.length > cap) break
-    const tag = message.role === 'assistant' ? 'assistant/message' : 'user/message'
-    const line = `[${tag}] ${text}`
-    if (signalUsed + line.length > signalBudget) break
-    signalLines.unshift(line)
-    signalUsed += line.length
-    split = i
-  }
-  // The digest layer mirrors the signal layer: tool-role messages carry no
-  // planner text, so they are skipped rather than emitted as bare `[user]` tag
-  // lines.
-  const digestLines: string[] = []
-  for (let i = 0; i < split; i++) {
-    const message = messages[i]!
-    if (message.role === 'tool') continue
-    digestLines.push(digestOf(message.role === 'assistant' ? 'assistant' : 'user', message.content))
-  }
-  let digest = digestLines.join('\n')
-  if (digest.length > digestBudget) {
-    // Reserve the cut marker (and its newline separator) before slicing the
-    // body, so the digest layer stays within digestBudget and the spec's
-    // "total ≤ maxChars" guarantee holds even when the signal layer uses its
-    // full share (spec §2.3). `markerFor(digestBudget)` has the longest digit
-    // count the body can take, so one refinement pass bounds the marker.
-    const total = digest.length
-    const markerFor = (body: number) => `… (truncated, showing the first ${body} characters of ${total})`
-    const body = Math.max(0, digestBudget - markerFor(digestBudget).length - 2)
-    digest = body > 0
-      ? `${markerFor(body)}\n\n${digest.slice(0, body)}`
-      : markerFor(0).length <= digestBudget ? markerFor(0) : ''
-  }
-  const signal = signalLines.join('\n\n')
-  if (!signal) return digest
-  return digest ? `${digest}\n\n${signal}` : signal
-}
-
-/**
- * Serialized text of one derived message (text blocks only). A tool result is
- * its own tool-role message in dsh 0.1.7 — no longer a `tool-result` first
- * block — and contributes no text to the trajectory or the char budget either
- * way, hence the role check. `role` stays optional because the digest layer
- * passes bare blocks.
- */
-export function messageText(message: Pick<Message, 'content'> & { role?: Message['role'] }): string {
-  if (message.role === 'tool') return ''
-  return message.content
-    // explicit predicate: the `typeof` guard survives the merge-extensible
-    // ContentBlock union (a plugin-added 'text' block may carry non-string text)
-    .filter((block): block is { type: 'text'; text: string } =>
-      block.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text)
-    .join('\n')
 }
